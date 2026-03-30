@@ -1,0 +1,132 @@
+<!-- =============================================================================
+     HôpitalSim V2 — Règles Wazuh custom
+     Plage IDs : 100001 – 100051
+     Répartition :
+       100001-100002 → A1 Brute-force Keycloak     (active response 10min)
+       100010-100011 → A2 SQL Injection DPI         (active response 1h)
+       100021        → A3 IDOR fiches de paie       (active response 10min)
+       100031        → A4 Énumération LDAP          (alerte niveau 9)
+       100040        → A5 Vol JWT (IP mismatch)     → géré Splunk, alerte Wazuh en complément
+       100050-100051 → A6 Dump Vault                → géré Splunk, alerte Wazuh en complément
+     ============================================================================= -->
+
+<group name="hopital,">
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       A1 — BRUTE-FORCE KEYCLOAK
+       Détection : 5 échecs de login depuis la même IP en 60 secondes
+       Source log : keycloak backend via HEC → champ event=LOGIN_ERROR
+       Active response : firewall-drop 600s sur règle 100002
+       ═══════════════════════════════════════════════════════════════════════ -->
+
+  <!-- Règle de base : 1 échec de connexion Keycloak -->
+  <rule id="100001" level="5">
+    <if_sid>0</if_sid>
+    <field name="service">keycloak</field>
+    <field name="event">LOGIN_ERROR</field>
+    <description>Échec de connexion Keycloak depuis $(src_ip)</description>
+    <group>authentication_failed,hopital,</group>
+  </rule>
+
+  <!-- Règle de corrélation : 5 échecs en 60s = brute-force confirmé -->
+  <rule id="100002" level="12" frequency="5" timeframe="60">
+    <if_matched_sid>100001</if_matched_sid>
+    <same_field>src_ip</same_field>
+    <description>Brute-force Keycloak — 5 échecs en 60s depuis $(src_ip)</description>
+    <group>authentication_failures,brute_force,hopital,</group>
+  </rule>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       A2 — SQL INJECTION DPI
+       Détection : présence de mots-clés SQL dans le paramètre ?search=
+       Source log : dpi-backend via HEC → champ query
+       Active response : firewall-drop 3600s sur règle 100011
+       ═══════════════════════════════════════════════════════════════════════ -->
+
+  <!-- Règle de base : 1 tentative d'injection SQL -->
+  <rule id="100010" level="10">
+    <if_sid>0</if_sid>
+    <field name="service">dpi-backend</field>
+    <field name="query" type="pcre2">(?i)('|"|--|;|OR\s|AND\s|UNION\s|SELECT\s|DROP\s|INSERT\s|UPDATE\s|DELETE\s)</field>
+    <description>Tentative d'injection SQL sur DPI — paramètre: $(query)</description>
+    <group>sql_injection,web_attack,hopital,</group>
+  </rule>
+
+  <!-- Règle de corrélation : 3 tentatives en 5 min = attaque persistante -->
+  <rule id="100011" level="13" frequency="3" timeframe="300">
+    <if_matched_sid>100010</if_matched_sid>
+    <same_field>src_ip</same_field>
+    <description>SQL injection répétée — $(src_ip) : 3+ tentatives en 5 min</description>
+    <group>sql_injection,attack,hopital,</group>
+  </rule>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       A3 — IDOR FICHES DE PAIE
+       Détection : accès à 4+ fiches de paie différentes en 30s
+       Source log : rh-backend via HEC → champ action=GET_PAIE
+       Active response : firewall-drop 600s sur règle 100021
+       Note : Splunk complète avec corrélation cross-service sur même IP
+       ═══════════════════════════════════════════════════════════════════════ -->
+
+  <rule id="100021" level="11" frequency="4" timeframe="30">
+    <if_sid>0</if_sid>
+    <field name="service">rh-backend</field>
+    <field name="action">GET_PAIE</field>
+    <same_field>src_ip</same_field>
+    <description>IDOR fiches de paie — $(src_ip) : 4+ accès en 30s (exfiltration probable)</description>
+    <group>idor,data_exfiltration,hopital,</group>
+  </rule>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       A4 — ÉNUMÉRATION LDAP
+       Détection : commande ldapsearch détectée dans les logs système
+       Source log : syslog depuis conteneurs (program=ldapsearch)
+       Pas d'active response — reconnaissance, pas encore une attaque
+       ═══════════════════════════════════════════════════════════════════════ -->
+
+  <rule id="100031" level="9">
+    <if_sid>0</if_sid>
+    <field name="program">ldapsearch</field>
+    <description>Énumération LDAP détectée depuis $(src_ip)</description>
+    <group>ldap_enum,recon,hopital,</group>
+  </rule>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       A5 — VOL DE JWT (complément Splunk)
+       Détection primaire : Splunk (corrélation IP login ≠ IP utilisation)
+       Ici : alerte Wazuh si le backend détecte lui-même le mismatch IP
+       Source log : dpi/rh/rdv-backend → champ action=JWT_IP_MISMATCH
+       ═══════════════════════════════════════════════════════════════════════ -->
+
+  <rule id="100040" level="10">
+    <if_sid>0</if_sid>
+    <field name="action">JWT_IP_MISMATCH</field>
+    <description>JWT utilisé depuis IP différente de l'IP de login — vol de token possible ($(src_ip))</description>
+    <group>session_hijacking,hopital,</group>
+  </rule>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       A6 — DUMP VAULT (complément Splunk)
+       Détection primaire : Splunk (corrélation volume + timing + token)
+       Ici : alerte Wazuh sur lecture unitaire puis dump massif
+       Source log : vault via HEC → champs service=vault, event_type=secret_read
+       ═══════════════════════════════════════════════════════════════════════ -->
+
+  <!-- Règle de base : 1 lecture de secret Vault -->
+  <rule id="100050" level="8">
+    <if_sid>0</if_sid>
+    <field name="service">vault</field>
+    <field name="event_type">secret_read</field>
+    <description>Lecture secret Vault par token $(auth_token)</description>
+    <group>vault_access,hopital,</group>
+  </rule>
+
+  <!-- Règle de corrélation : 4 secrets lus en 5s = dump automatisé -->
+  <rule id="100051" level="13" frequency="4" timeframe="5">
+    <if_matched_sid>100050</if_matched_sid>
+    <same_field>auth_token</same_field>
+    <description>Dump Vault massif — 4+ secrets en 5s (token: $(auth_token))</description>
+    <group>vault_dump,critical,data_exfiltration,hopital,</group>
+  </rule>
+
+</group>

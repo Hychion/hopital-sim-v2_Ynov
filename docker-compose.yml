@@ -1,0 +1,383 @@
+# =============================================================================
+# HôpitalSim V2 — V1 + couche SSI (Splunk + Wazuh)
+# Répartition des rôles :
+#   Wazuh  → détection temps réel + active response (A1, A2, A3, A4)
+#   Splunk → corrélation cross-source + investigation (A5, A6)
+# =============================================================================
+
+networks:
+  iam_net:  { driver: bridge, ipam: { config: [{ subnet: 172.20.0.0/24 }] } }
+  app_net:  { driver: bridge, ipam: { config: [{ subnet: 172.21.0.0/24 }] } }
+  soc_net:  { driver: bridge, ipam: { config: [{ subnet: 172.22.0.0/24 }] } }
+  kali_net: { driver: bridge, ipam: { config: [{ subnet: 172.25.0.0/24 }] } }
+
+volumes:
+  postgres_kc:
+  postgres_dpi:
+  postgres_rh:
+  mongo_rdv:
+  vault_logs:
+  splunk_var:
+  splunk_etc:
+  wazuh_idx:
+  wazuh_mgr_etc:
+  wazuh_mgr_var:
+
+services:
+
+  # ── PostgreSQL Keycloak ───────────────────────────────────────────────────────
+  postgres-keycloak:
+    image: postgres:15-alpine
+    container_name: hopital-keycloak-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       keycloak
+      POSTGRES_USER:     keycloak
+      POSTGRES_PASSWORD: keycloak_secret
+    volumes:
+      - postgres_kc:/var/lib/postgresql/data
+    networks: [iam_net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U keycloak -d keycloak"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── Keycloak ──────────────────────────────────────────────────────────────────
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.1.4
+    container_name: hopital-keycloak
+    restart: unless-stopped
+    command: start-dev --import-realm
+    environment:
+      KC_DB:                       postgres
+      KC_DB_URL:                   jdbc:postgresql://postgres-keycloak:5432/keycloak
+      KC_DB_USERNAME:              keycloak
+      KC_DB_PASSWORD:              keycloak_secret
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HTTP_ENABLED:             "true"
+      KC_HOSTNAME_STRICT:          "false"
+      KC_HTTP_PORT:                "8080"
+      # Splunk HEC — logs d'auth Keycloak
+      SPLUNK_HEC_URL:              "http://hopital-splunk:8088"
+      SPLUNK_HEC_TOKEN:            "hopital-hec-2024"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./keycloak/realm-hopital.json:/opt/keycloak/data/import/realm-hopital.json
+    depends_on:
+      postgres-keycloak: { condition: service_healthy }
+    networks: [iam_net, app_net, soc_net]
+    healthcheck:
+      test: ["CMD-SHELL",
+        "wget -qO- http://localhost:8080/realms/hopital/.well-known/openid-configuration > /dev/null 2>&1"]
+      interval: 15s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
+
+  # ── Vault ─────────────────────────────────────────────────────────────────────
+  vault:
+    image: hashicorp/vault:1.15
+    container_name: hopital-vault
+    restart: unless-stopped
+    cap_add: [IPC_LOCK]
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID:  "myroot_token_12345"
+      VAULT_DEV_LISTEN_ADDRESS: "0.0.0.0:8200"
+      VAULT_ADDR:               "http://0.0.0.0:8200"
+      # Audit log vers Splunk (A6 — dump Vault)
+      SPLUNK_HEC_URL:           "http://hopital-splunk:8088"
+      SPLUNK_HEC_TOKEN:         "hopital-hec-2024"
+    ports:
+      - "8200:8200"
+    volumes:
+      - vault_logs:/vault/logs
+      - ./vault/init.sh:/vault/init.sh
+    command: server -dev
+    networks: [iam_net, soc_net]
+    healthcheck:
+      test: ["CMD", "vault", "status", "-address=http://127.0.0.1:8200"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  # ── DPI ───────────────────────────────────────────────────────────────────────
+  postgres-dpi:
+    image: postgres:15-alpine
+    container_name: hopital-dpi-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       dpi_hopital
+      POSTGRES_USER:     dpi_user
+      POSTGRES_PASSWORD: dpi_pass_2024
+    volumes:
+      - postgres_dpi:/var/lib/postgresql/data
+      - ./dpi/backend/schema.sql:/docker-entrypoint-initdb.d/schema.sql
+    networks: [app_net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dpi_user -d dpi_hopital"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  dpi-backend:
+    build: { context: ./dpi/backend }
+    image: hopital-v1/dpi-backend:latest
+    container_name: hopital-dpi-backend
+    restart: unless-stopped
+    environment:
+      PORT:             "4000"
+      DB_HOST:          postgres-dpi
+      DB_NAME:          dpi_hopital
+      DB_USER:          dpi_user
+      DB_PASSWORD:      dpi_pass_2024
+      KEYCLOAK_URL:     "http://keycloak:8080"
+      KEYCLOAK_REALM:   "hopital"
+      # Splunk HEC — logs DPI (A2 SQLi détectée ici)
+      SPLUNK_HEC_URL:   "http://hopital-splunk:8088"
+      SPLUNK_HEC_TOKEN: "hopital-hec-2024"
+      SPLUNK_INDEX:     "hopital-dpi"
+    depends_on:
+      postgres-dpi: { condition: service_healthy }
+      keycloak:     { condition: service_started }
+    networks: [app_net, soc_net]
+
+  dpi-frontend:
+    build: { context: ./dpi/frontend }
+    image: hopital-v1/dpi-frontend:latest
+    container_name: hopital-dpi-frontend
+    restart: unless-stopped
+    ports: ["3001:80"]
+    depends_on: [dpi-backend]
+    networks: [app_net]
+
+  # ── RDV ───────────────────────────────────────────────────────────────────────
+  mongo-rdv:
+    image: mongo:7.0
+    container_name: hopital-rdv-db
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: rdv_admin
+      MONGO_INITDB_ROOT_PASSWORD: rdv_pass_2024
+      MONGO_INITDB_DATABASE:      rdv_hopital
+    volumes:
+      - mongo_rdv:/data/db
+      - ./rdv/backend/mongo-init.js:/docker-entrypoint-initdb.d/init.js
+    networks: [app_net]
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  rdv-backend:
+    build: { context: ./rdv/backend }
+    image: hopital-v1/rdv-backend:latest
+    container_name: hopital-rdv-backend
+    restart: unless-stopped
+    environment:
+      PORT:             "4000"
+      MONGO_URI:        "mongodb://rdv_admin:rdv_pass_2024@mongo-rdv:27017/rdv_hopital?authSource=admin"
+      KEYCLOAK_URL:     "http://keycloak:8080"
+      KEYCLOAK_REALM:   "hopital"
+      SPLUNK_HEC_URL:   "http://hopital-splunk:8088"
+      SPLUNK_HEC_TOKEN: "hopital-hec-2024"
+      SPLUNK_INDEX:     "hopital-rdv"
+    depends_on:
+      mongo-rdv: { condition: service_healthy }
+      keycloak:  { condition: service_started }
+    networks: [app_net, soc_net]
+
+  rdv-frontend:
+    build: { context: ./rdv/frontend }
+    image: hopital-v1/rdv-frontend:latest
+    container_name: hopital-rdv-frontend
+    restart: unless-stopped
+    ports: ["3002:80"]
+    depends_on: [rdv-backend]
+    networks: [app_net]
+
+  # ── RH ────────────────────────────────────────────────────────────────────────
+  postgres-rh:
+    image: postgres:15-alpine
+    container_name: hopital-rh-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB:       rh_hopital
+      POSTGRES_USER:     rh_user
+      POSTGRES_PASSWORD: rh_pass_2024
+    volumes:
+      - postgres_rh:/var/lib/postgresql/data
+      - ./rh/backend/schema.sql:/docker-entrypoint-initdb.d/schema.sql
+    networks: [app_net]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rh_user -d rh_hopital"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  rh-backend:
+    build: { context: ./rh/backend }
+    image: hopital-v1/rh-backend:latest
+    container_name: hopital-rh-backend
+    restart: unless-stopped
+    environment:
+      PORT:             "4000"
+      DB_HOST:          postgres-rh
+      DB_NAME:          rh_hopital
+      DB_USER:          rh_user
+      DB_PASSWORD:      rh_pass_2024
+      KEYCLOAK_URL:     "http://keycloak:8080"
+      KEYCLOAK_REALM:   "hopital"
+      # Splunk HEC — logs RH (A3 IDOR détectée ici)
+      SPLUNK_HEC_URL:   "http://hopital-splunk:8088"
+      SPLUNK_HEC_TOKEN: "hopital-hec-2024"
+      SPLUNK_INDEX:     "hopital-rh"
+    depends_on:
+      postgres-rh: { condition: service_healthy }
+      keycloak:    { condition: service_started }
+    networks: [app_net, soc_net]
+
+  rh-frontend:
+    build: { context: ./rh/frontend }
+    image: hopital-v1/rh-frontend:latest
+    container_name: hopital-rh-frontend
+    restart: unless-stopped
+    ports: ["3003:80"]
+    depends_on: [rh-backend]
+    networks: [app_net]
+
+  # ── Kali ──────────────────────────────────────────────────────────────────────
+  kali:
+    image: kalilinux/kali-rolling:latest
+    container_name: hopital-kali
+    restart: unless-stopped
+    command: >
+      bash -c "
+        apt-get update -qq --allow-insecure-repositories &&
+        apt-get install -y -qq --allow-unauthenticated curl wget python3 nmap hydra sqlmap netcat-openbsd jq ldap-utils &&
+        echo '=== Kali prêt ===' &&
+        while true; do
+          echo '=== Lancement attaques.sh ===';
+          bash /kali/attaques.sh 2>&1 | tee /kali/resultats.log;
+          echo '=== Cycle terminé — relance dans 60s ===';
+          sleep 60;
+        done
+      "
+    volumes:
+      - ./kali:/kali
+    networks: [app_net, iam_net, kali_net, soc_net]
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # COUCHE SSI — soc_net 172.22.0.0/24
+  # ═══════════════════════════════════════════════════════════════════════════
+
+  # ── Splunk SIEM ───────────────────────────────────────────────────────────────
+  # Rôle : corrélation cross-source, investigation A5 (JWT) et A6 (Vault)
+  # Reçoit : logs HEC de tous les backends + alertes Wazuh
+  splunk:
+    image: splunk/splunk:9.3.2
+    platform: linux/amd64
+    container_name: hopital-splunk
+    restart: unless-stopped
+    environment:
+      SPLUNK_START_ARGS: "--accept-license"
+      SPLUNK_PASSWORD:   "Admin1234!"
+      SPLUNK_HEC_TOKEN:  "hopital-hec-2024"
+    ports:
+      - "8000:8000"   # UI web SOC
+      - "8088:8088"   # HEC — réception logs applicatifs
+      - "8089:8089"   # REST API
+    volumes:
+      - splunk_var:/opt/splunk/var
+      - splunk_etc:/opt/splunk/etc
+      - ./soc/splunk/indexes.conf:/opt/splunk/etc/apps/hopital/local/indexes.conf
+      - ./soc/splunk/inputs.conf:/opt/splunk/etc/apps/hopital/local/inputs.conf
+    networks: [soc_net]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000 > /dev/null 2>&1"]
+      interval: 30s
+      timeout: 10s
+      retries: 20
+      start_period: 120s
+
+  # ── Wazuh Indexer (OpenSearch) ────────────────────────────────────────────────
+  # Rôle : stockage persistant des alertes Wazuh
+  # Prérequis : sudo sysctl -w vm.max_map_count=262144
+  wazuh-indexer:
+    image: wazuh/wazuh-indexer:4.8.0
+    platform: linux/amd64
+    container_name: hopital-wazuh-indexer
+    restart: unless-stopped
+    environment:
+      OPENSEARCH_JAVA_OPTS:      "-Xms512m -Xmx512m"
+      discovery.type:            single-node
+      plugins.security.disabled: "true"
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile:  { soft: 65536, hard: 65536 }
+    ports: ["9200:9200"]
+    volumes:
+      - wazuh_idx:/var/lib/wazuh-indexer
+    networks: [soc_net]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health | grep -q status"]
+      interval: 20s
+      timeout: 10s
+      retries: 15
+      start_period: 60s
+
+  # ── Wazuh Manager (EDR) ───────────────────────────────────────────────────────
+  # Rôle : détection temps réel + active response (A1, A2, A3, A4)
+  # Multi-réseau : soc_net (indexer) + app_net + iam_net (réception logs)
+  wazuh-manager:
+    image: wazuh/wazuh-manager:4.8.0
+    platform: linux/amd64
+    container_name: hopital-wazuh-manager
+    restart: unless-stopped
+    environment:
+      INDEXER_URL:                    "http://wazuh-indexer:9200"
+      INDEXER_USERNAME:               "admin"
+      INDEXER_PASSWORD:               "admin"
+      FILEBEAT_SSL_VERIFICATION_MODE: "none"
+    ports:
+      - "1514:1514/udp"
+      - "1514:1514/tcp"
+      - "1515:1515"
+      - "55000:55000"
+    volumes:
+      - wazuh_mgr_etc:/var/ossec/etc
+      - wazuh_mgr_var:/var/ossec/var
+      - ./soc/wazuh/ossec.conf:/var/ossec/etc/ossec.conf
+      - ./soc/wazuh/rules/hopital.xml:/var/ossec/etc/rules/hopital.xml
+    depends_on:
+      wazuh-indexer: { condition: service_healthy }
+    networks: [soc_net, app_net, iam_net]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:55000/ > /dev/null 2>&1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+  # ── Wazuh Dashboard ───────────────────────────────────────────────────────────
+  # Rôle : interface analyste SOC — visualisation des alertes Wazuh
+  # soc_net uniquement — ne parle qu'à l'indexer et au manager
+  wazuh-dashboard:
+    image: wazuh/wazuh-dashboard:4.8.0
+    platform: linux/amd64
+    container_name: hopital-wazuh-dashboard
+    restart: unless-stopped
+    environment:
+      INDEXER_USERNAME:   "admin"
+      INDEXER_PASSWORD:   "admin"
+      WAZUH_API_URL:      "http://wazuh-manager"
+      SERVER_SSL_ENABLED: "false"
+      OPENSEARCH_HOSTS:   "http://wazuh-indexer:9200"
+    ports: ["5601:5601"]
+    depends_on:
+      wazuh-indexer: { condition: service_healthy }
+      wazuh-manager: { condition: service_healthy }
+    networks: [soc_net]
